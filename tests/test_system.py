@@ -1,0 +1,208 @@
+"""Testes do módulo system (sem Qt, sem tocar no sistema real)."""
+
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from modotv import system  # noqa: E402
+
+HELPER = ROOT / "helper" / "modotv-root-helper"
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setenv("MODOTV_SELF", "")
+    monkeypatch.setattr(system.shutil, "which", lambda name: None)
+    monkeypatch.setattr(system, "run", lambda cmd, timeout=8.0: (127, ""))
+    return tmp_path
+
+
+# ------------------------------------------------------------ arquivos .desktop
+
+def test_exec_quote_simple_and_spaces():
+    assert system.desktop_exec_quote("/usr/bin/steam") == "/usr/bin/steam"
+    assert system.desktop_exec_quote("/home/joão/meu app") == '"/home/joão/meu app"'
+    assert system.desktop_exec_quote("100%") == '"100%%"'
+    assert system.desktop_exec_quote('a"b$c`d') == '"a\\"b\\$c\\`d"'
+
+
+def test_desktop_exec_doubles_backslashes():
+    assert system.desktop_exec(["a\\b"]) == '"a\\\\\\\\b"'
+
+
+def test_render_rejects_newlines():
+    with pytest.raises(ValueError):
+        system.render_desktop_file({"Name": "x\nExec=rm"})
+
+
+def test_create_and_remove_launchers(home):
+    res = system.create_launchers(["steam", "desktop", "tv"])
+    assert res.ok, res.text()
+    for key in ("steam", "desktop", "tv"):
+        path = system.launcher_path(key)
+        assert path.exists()
+        assert "X-ModoTV=true" in path.read_text()
+    assert sorted(system.existing_launchers()) == ["desktop", "steam", "tv"]
+    # Segunda vez: idempotente.
+    again = system.create_launchers(["steam"])
+    assert any("sem mudanças" in s for s in again.steps)
+    res = system.remove_launchers()
+    assert res.ok
+    assert system.existing_launchers() == []
+
+
+def test_never_overwrites_foreign_file(home):
+    path = system.launcher_path("steam")
+    path.parent.mkdir(parents=True)
+    path.write_text("[Desktop Entry]\nName=Meu\n")
+    res = system.create_launchers(["steam"])
+    assert not res.ok
+    assert path.read_text() == "[Desktop Entry]\nName=Meu\n"
+    res = system.remove_launchers()
+    assert path.exists()
+
+
+def test_dry_run_writes_nothing(home):
+    res = system.create_launchers(["steam", "tv"], dry_run=True)
+    assert res.ok
+    assert all("[simulação]" in s for s in res.steps if "criaria" in s)
+    assert not system.applications_dir().exists()
+    res = system.set_autostart(True, dry_run=True)
+    assert not system.autostart_path().exists()
+
+
+def test_autostart_roundtrip(home):
+    assert system.set_autostart(True).ok
+    text = system.autostart_path().read_text()
+    assert "--trocar tv" in text and "--aguardar 6" in text
+    assert system.set_autostart(False).ok
+    assert not system.autostart_path().exists()
+
+
+def test_unknown_launcher(home):
+    assert not system.create_launchers(["rm -rf"]).ok
+
+
+# ---------------------------------------------------------------- login manager
+
+def test_parse_ini_section(tmp_path):
+    f = tmp_path / "a.conf"
+    f.write_text("[General]\nX=1\n# comentário\n[Autologin]\nUser=ana\nSession = plasma.desktop\n")
+    assert system.parse_ini_section(str(f), "Autologin") == {"User": "ana", "Session": "plasma.desktop"}
+    assert system.parse_ini_section(str(tmp_path / "nada.conf"), "Autologin") == {}
+
+
+def test_read_dm_autologin_and_boot_mode(home, tmp_path, monkeypatch):
+    conf_dir = tmp_path / "sddm.conf.d"
+    conf_dir.mkdir()
+    monkeypatch.setitem(system.DM_CONF_DIRS, "sddm", str(conf_dir))
+    (conf_dir / "kde_settings.conf").write_text("[Autologin]\nUser=ana\nSession=plasma\n")
+    info = system.read_dm_autologin("sddm")
+    assert info["ours"] is None and len(info["others"]) == 1
+    assert system.boot_mode("sddm") == "desktop"
+
+    (conf_dir / system.DM_CONF_NAME).write_text(
+        "# Criado pelo Modo TV\n[Autologin]\nUser=ana\nSession=plasma-bigscreen-wayland.desktop\n")
+    assert system.boot_mode("sddm") == "tv-session"
+
+    (conf_dir / system.DM_CONF_NAME).write_text("[Autologin]\nUser=ana\nSession=plasma.desktop\n")
+    assert system.boot_mode("sddm") == "desktop"
+    system.set_autostart(True)
+    assert system.boot_mode("sddm") == "desktop+tv"
+
+
+def test_plan_boot_mode_unsupported_dm(home):
+    cmds, res = system.plan_boot_mode("tv-session", "gdm")
+    assert cmds == [] and not res.ok
+
+
+def test_plan_boot_mode_tv_session(home, monkeypatch):
+    monkeypatch.setattr(system, "find_bigscreen_session_file", lambda: "plasma-bigscreen-wayland.desktop")
+    monkeypatch.setattr(system, "current_user", lambda: "ana")
+    cmds, res = system.plan_boot_mode("tv-session", "plasmalogin")
+    assert res.ok
+    assert cmds == [["pkexec", system.helper_path(), "autologin-set", "plasmalogin", "ana",
+                     "plasma-bigscreen-wayland.desktop"]]
+
+
+def test_install_command_whitelist():
+    assert system.root_install_command(["plasma-bigscreen"])[-2:] == ["install", "plasma-bigscreen"]
+    with pytest.raises(ValueError):
+        system.root_install_command(["plasma-bigscreen", "--overwrite=*"])
+
+
+# ----------------------------------------------------------------------- troca
+
+def test_switch_dry_run(monkeypatch):
+    monkeypatch.setattr(system, "check_session_ready", lambda: [])
+    monkeypatch.setattr(system, "pkg_version", lambda name: "6.8.3-1")
+    monkeypatch.setattr(system, "current_shell", lambda: "desktop")
+    monkeypatch.setattr(system, "swap_session_command", lambda: "/usr/bin/plasma-bigscreen-swap-session")
+    res = system.switch("tv", dry_run=True)
+    assert res.ok
+    assert res.steps == ["[simulação] /usr/bin/plasma-bigscreen-swap-session"]
+    res = system.switch("alternar", dry_run=True)
+    assert "plasma-bigscreen-swap-session" in res.steps[0]
+
+
+def test_switch_fallback_and_desktop(monkeypatch):
+    monkeypatch.setattr(system, "swap_session_command", lambda: None)
+    monkeypatch.setattr(system, "find_bigscreen_shell_id", lambda: "org.kde.plasma.bigscreen")
+    assert system.switch_commands("tv") == [["plasmashell", "--replace", "-p", "org.kde.plasma.bigscreen"]]
+    assert system.switch_commands("desktop") == [["plasmashell", "--replace", "-p", "org.kde.plasma.desktop"]]
+
+
+def test_switch_refuses_outside_wayland(monkeypatch):
+    monkeypatch.setenv("XDG_SESSION_TYPE", "tty")
+    res = system.switch("tv", dry_run=True)
+    assert not res.ok
+
+
+def test_current_shell_detection(monkeypatch):
+    monkeypatch.setenv("XDG_SESSION_DESKTOP", "KDE")
+    tv_line = "123 /usr/bin/plasmashell -p org.kde.plasma.bigscreen"
+    monkeypatch.setattr(system, "plasmashell_cmdlines", lambda: [tv_line])
+    assert system.current_shell() == "tv"
+    monkeypatch.setattr(system, "plasmashell_cmdlines", lambda: ["123 /usr/bin/plasmashell --no-respawn"])
+    assert system.current_shell() == "desktop"
+    monkeypatch.setenv("XDG_SESSION_DESKTOP", "plasma-bigscreen-wayland")
+    assert system.current_shell() == "tv"
+    monkeypatch.setattr(system, "plasmashell_cmdlines", lambda: [])
+    assert system.current_shell() == "nenhum"
+
+
+# --------------------------------------------------------------- helper root
+
+def _helper(*args):
+    return subprocess.run(["bash", str(HELPER), *args], capture_output=True, text=True)
+
+
+@pytest.mark.parametrize("args", [
+    ["install", "bash"],
+    ["install", "plasma-bigscreen", "--overwrite=/*"],
+    ["autologin-set", "gdm", "ana", "plasma.desktop"],
+    ["autologin-set", "sddm", "Ana;rm", "plasma.desktop"],
+    ["autologin-set", "sddm", "root", "../../etc/passwd"],
+    ["autologin-clear", "lightdm"],
+    ["qualquer-coisa"],
+])
+def test_helper_rejects_bad_input(args):
+    proc = _helper(*args)
+    assert proc.returncode == 2, proc.stdout + proc.stderr
+    assert "modotv-root-helper:" in proc.stderr
+
+
+def test_helper_rejects_root_autologin():
+    if os.geteuid() != 0:
+        pytest.skip("só verificável rodando como root")
+    proc = _helper("autologin-set", "sddm", "root", "plasma.desktop")
+    assert proc.returncode == 2

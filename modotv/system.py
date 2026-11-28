@@ -1,0 +1,768 @@
+"""Detecção do ambiente e ações do Modo TV.
+
+Este módulo não depende de Qt, para poder ser usado pela linha de comando
+(lançadores, autostart) e testado sem interface gráfica.
+
+Regras de segurança:
+- nada aqui roda como root; ações administrativas passam pelo helper
+  (helper/modotv-root-helper) via pkexec, que valida tudo de novo;
+- só tocamos em arquivos criados pelo próprio projeto (marcados com
+  X-ModoTV=true ou com o nome zz-modo-tv.conf);
+- modo simulação (dry_run) devolve os passos sem executá-los.
+"""
+
+from __future__ import annotations
+
+import datetime as _dt
+import fcntl
+import glob
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+APP_ID = "modo-tv"
+MARKER_KEY = "X-ModoTV"
+DM_CONF_NAME = "zz-modo-tv.conf"
+DM_CONF_DIRS = {
+    "sddm": "/etc/sddm.conf.d",
+    "plasmalogin": "/etc/plasmalogin.conf.d",
+}
+WAYLAND_SESSIONS = "/usr/share/wayland-sessions"
+PLASMA_SHELLS = "/usr/share/plasma/shells"
+DESKTOP_SHELL_ID = "org.kde.plasma.desktop"
+
+# Pacotes que a interface oferece. O helper root aceita SOMENTE estes nomes.
+PACKAGES = [
+    {
+        "name": "plasma-bigscreen",
+        "label": "Plasma Bigscreen",
+        "required": True,
+        "description": "A interface de TV do KDE, com suporte a controle.",
+    },
+    {
+        "name": "kdeconnect",
+        "label": "KDE Connect",
+        "required": False,
+        "description": "Use o celular como controle remoto, mouse e teclado.",
+    },
+    {
+        "name": "steam",
+        "label": "Steam",
+        "required": False,
+        "description": "Para abrir o Big Picture a partir do modo TV.",
+    },
+    {
+        "name": "plasma-keyboard",
+        "label": "Teclado virtual do Plasma",
+        "required": False,
+        "description": "Digitar na tela usando o controle.",
+    },
+    {
+        "name": "libcec",
+        "label": "libcec (HDMI-CEC)",
+        "required": False,
+        "description": "Controle remoto da TV via HDMI (precisa de adaptador na maioria dos PCs).",
+    },
+]
+ALLOWED_PACKAGES = {p["name"] for p in PACKAGES}
+
+BOOT_MODES = {
+    "desktop": "Desktop normal",
+    "tv-session": "Direto na TV (sessão Bigscreen)",
+    "desktop+tv": "Desktop + TV automática",
+}
+
+
+# ---------------------------------------------------------------------------
+# Caminhos XDG
+# ---------------------------------------------------------------------------
+
+def _xdg(var: str, default: str) -> Path:
+    value = os.environ.get(var, "")
+    return Path(value) if value.startswith("/") else Path.home() / default
+
+
+def state_dir() -> Path:
+    return _xdg("XDG_STATE_HOME", ".local/state") / APP_ID
+
+
+def applications_dir() -> Path:
+    return _xdg("XDG_DATA_HOME", ".local/share") / "applications"
+
+
+def autostart_dir() -> Path:
+    return _xdg("XDG_CONFIG_HOME", ".config") / "autostart"
+
+
+def runtime_dir() -> Path | None:
+    value = os.environ.get("XDG_RUNTIME_DIR", "")
+    return Path(value) if value.startswith("/") and os.path.isdir(value) else None
+
+
+# ---------------------------------------------------------------------------
+# Execução de comandos
+# ---------------------------------------------------------------------------
+
+def run(cmd: list[str], timeout: float = 8.0) -> tuple[int, str]:
+    """Roda um comando e devolve (código, saída). Nunca levanta exceção."""
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=timeout,
+            env={**os.environ, "LC_ALL": "C"},
+        )
+        return proc.returncode, proc.stdout.strip()
+    except FileNotFoundError:
+        return 127, f"comando não encontrado: {cmd[0]}"
+    except subprocess.TimeoutExpired:
+        return 124, f"tempo esgotado: {' '.join(cmd)}"
+    except OSError as exc:  # pragma: no cover - defensivo
+        return 126, str(exc)
+
+
+def spawn_detached(cmd: list[str]) -> None:
+    """Inicia um processo que sobrevive ao fim deste programa.
+
+    Preferimos systemd-run --user, que coloca o processo numa unidade
+    própria (não morre junto com a janela/terminal que o iniciou).
+    """
+    if shutil.which("systemd-run") and os.environ.get("DBUS_SESSION_BUS_ADDRESS"):
+        unit = f"modo-tv-{int(time.time())}"
+        full = ["systemd-run", "--user", "--collect", "--quiet", f"--unit={unit}", "--", *cmd]
+    else:
+        full = cmd
+    subprocess.Popen(  # noqa: S603 - lista fixa, sem shell
+        full,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Detecção
+# ---------------------------------------------------------------------------
+
+def pkg_version(name: str) -> str | None:
+    code, out = run(["pacman", "-Q", name])
+    if code == 0 and out:
+        parts = out.split()
+        return parts[1] if len(parts) > 1 else out
+    return None
+
+
+def pkg_available(name: str) -> bool:
+    code, _ = run(["pacman", "-Si", name], timeout=15)
+    return code == 0
+
+
+def plasma_version() -> str | None:
+    code, out = run(["plasmashell", "--version"])
+    if code == 0 and out:
+        match = re.search(r"(\d+\.\d+(?:\.\d+)?)", out)
+        return match.group(1) if match else out
+    return None
+
+
+def find_bigscreen_session_file() -> str | None:
+    """Nome do .desktop da sessão Bigscreen (ex.: plasma-bigscreen-wayland.desktop)."""
+    hits = sorted(glob.glob(os.path.join(WAYLAND_SESSIONS, "*bigscreen*.desktop")))
+    return os.path.basename(hits[0]) if hits else None
+
+
+def find_desktop_session_file() -> str | None:
+    for name in ("plasma.desktop", "plasmawayland.desktop"):
+        if os.path.exists(os.path.join(WAYLAND_SESSIONS, name)):
+            return name
+    return None
+
+
+def find_bigscreen_shell_id() -> str:
+    hits = sorted(glob.glob(os.path.join(PLASMA_SHELLS, "*bigscreen*")))
+    return os.path.basename(hits[0]) if hits else "org.kde.plasma.bigscreen"
+
+
+def swap_session_command() -> str | None:
+    return shutil.which("plasma-bigscreen-swap-session")
+
+
+def display_manager() -> str | None:
+    """Nome do gerenciador de login ativo (sddm, plasmalogin, ...)."""
+    link = "/etc/systemd/system/display-manager.service"
+    try:
+        target = os.path.basename(os.readlink(link))
+    except OSError:
+        return None
+    return target.removesuffix(".service") or None
+
+
+def session_info() -> dict:
+    return {
+        "type": os.environ.get("XDG_SESSION_TYPE", ""),
+        "desktop": os.environ.get("XDG_SESSION_DESKTOP", "") or os.environ.get("DESKTOP_SESSION", ""),
+        "runtime_dir": bool(runtime_dir()),
+        "dbus": bool(os.environ.get("DBUS_SESSION_BUS_ADDRESS")),
+    }
+
+
+def plasmashell_cmdlines() -> list[str]:
+    code, out = run(["pgrep", "-a", "plasmashell"])
+    return out.splitlines() if code == 0 else []
+
+
+def current_shell() -> str:
+    """'tv', 'desktop' ou 'nenhum'.
+
+    A prova é o processo plasmashell em execução (com -p ...bigscreen) ou a
+    sessão nativa do Bigscreen. Arquivos de estado não são usados como prova.
+    """
+    lines = plasmashell_cmdlines()
+    if not lines:
+        return "nenhum"
+    if any("bigscreen" in line for line in lines):
+        return "tv"
+    if "bigscreen" in session_info()["desktop"].lower():
+        # Sessão nativa sem -p explícito: o shell padrão é o Bigscreen,
+        # a menos que alguém tenha trocado para o desktop com -p.
+        if any(DESKTOP_SHELL_ID in line for line in lines):
+            return "desktop"
+        return "tv"
+    return "desktop"
+
+
+def inputhandler_running() -> bool:
+    code, _ = run(["pgrep", "-f", "plasma-bigscreen-inputhandler"])
+    return code == 0
+
+
+def controllers() -> list[str]:
+    names = []
+    for path in sorted(glob.glob("/dev/input/by-id/*-event-joystick")):
+        base = os.path.basename(path)
+        base = re.sub(r"^(usb|bluetooth)-", "", base)
+        base = base.removesuffix("-event-joystick")
+        names.append(base.replace("_", " "))
+    if not names:
+        # Controles Bluetooth nem sempre aparecem em by-id.
+        try:
+            text = Path("/proc/bus/input/devices").read_text(errors="replace")
+        except OSError:
+            text = ""
+        for block in text.split("\n\n"):
+            if re.search(r"^H: Handlers=.*\bjs\d+", block, re.M):
+                match = re.search(r'^N: Name="([^"]*)"', block, re.M)
+                if match:
+                    names.append(match.group(1))
+    return names
+
+
+def read_dm_autologin(dm: str | None) -> dict:
+    """Lê o arquivo do projeto e procura outras configurações de autologin."""
+    result = {"ours": None, "others": []}
+    if not dm or dm not in DM_CONF_DIRS:
+        return result
+    conf_dir = DM_CONF_DIRS[dm]
+    ours = os.path.join(conf_dir, DM_CONF_NAME)
+    candidates = sorted(glob.glob(os.path.join(conf_dir, "*.conf")))
+    main_conf = f"/etc/{dm}.conf"
+    if os.path.exists(main_conf):
+        candidates.insert(0, main_conf)
+    for path in candidates:
+        section = parse_ini_section(path, "Autologin")
+        if not section:
+            continue
+        entry = {"file": path, "session": section.get("Session", ""), "user": section.get("User", "")}
+        if path == ours:
+            result["ours"] = entry
+        else:
+            result["others"].append(entry)
+    return result
+
+
+def parse_ini_section(path: str, wanted: str) -> dict:
+    """Parser mínimo de INI: nunca executa nada, só lê chave=valor."""
+    try:
+        text = Path(path).read_text(errors="replace")
+    except OSError:
+        return {}
+    data: dict[str, str] = {}
+    current = None
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith(("#", ";")):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            current = line[1:-1].strip()
+            continue
+        if current == wanted and "=" in line:
+            key, value = line.split("=", 1)
+            data[key.strip()] = value.strip()
+    return data
+
+
+def autostart_path() -> Path:
+    return autostart_dir() / f"{APP_ID}-autostart.desktop"
+
+
+def boot_mode(dm: str | None = None) -> str:
+    dm = dm if dm is not None else display_manager()
+    ours = read_dm_autologin(dm)["ours"]
+    has_autostart = is_ours(autostart_path())
+    if ours and "bigscreen" in ours["session"]:
+        return "tv-session"
+    if ours and has_autostart:
+        return "desktop+tv"
+    return "desktop"
+
+
+# ---------------------------------------------------------------------------
+# Arquivos .desktop (lançadores e autostart)
+# ---------------------------------------------------------------------------
+
+def desktop_exec_quote(arg: str) -> str:
+    """Escapa um argumento para o campo Exec da especificação .desktop."""
+    if arg and re.fullmatch(r"[A-Za-z0-9_@+=:,./-]+", arg):
+        return arg
+    escaped = arg.replace("\\", "\\\\").replace('"', '\\"').replace("`", "\\`").replace("$", "\\$")
+    escaped = escaped.replace("%", "%%")
+    return f'"{escaped}"'
+
+
+def desktop_exec(args: list[str]) -> str:
+    # Dentro de arquivos .desktop a barra invertida também é escape de string,
+    # por isso ela é dobrada mais uma vez.
+    return " ".join(desktop_exec_quote(a) for a in args).replace("\\", "\\\\")
+
+
+def self_command() -> list[str]:
+    """Como este programa deve ser chamado pelos lançadores."""
+    wrapper = os.environ.get("MODOTV_SELF")
+    if wrapper and os.path.isabs(wrapper) and os.access(wrapper, os.X_OK):
+        return [wrapper]
+    found = shutil.which("modo-tv")
+    if found:
+        return [os.path.abspath(found)]
+    return [sys.executable, "-P", str(Path(__file__).resolve().parent.parent / "run.py")]
+
+
+def launcher_specs() -> dict[str, dict]:
+    me = self_command()
+    return {
+        "steam": {
+            "Name": "Steam (Big Picture)",
+            "Comment": "Abre a Steam no modo de TV",
+            "Exec": desktop_exec(["steam", "-gamepadui"]),
+            "Icon": "steam",
+        },
+        "desktop": {
+            "Name": "Voltar ao Desktop",
+            "Comment": "Sai do modo TV e volta ao Plasma Desktop",
+            "Exec": desktop_exec([*me, "--trocar", "desktop"]),
+            "Icon": "user-desktop",
+        },
+        "tv": {
+            "Name": "Entrar no Modo TV",
+            "Comment": "Troca para o Plasma Bigscreen na mesma sessão",
+            "Exec": desktop_exec([*me, "--trocar", "tv"]),
+            "Icon": "video-television",
+        },
+    }
+
+
+def launcher_path(key: str) -> Path:
+    return applications_dir() / f"{APP_ID}-{key}.desktop"
+
+
+def is_ours(path: Path) -> bool:
+    try:
+        text = path.read_text(errors="replace")
+    except OSError:
+        return False
+    return f"{MARKER_KEY}=true" in text
+
+
+def render_desktop_file(fields: dict[str, str], extra: dict[str, str] | None = None) -> str:
+    lines = ["[Desktop Entry]", "Type=Application"]
+    for key, value in {**fields, **(extra or {})}.items():
+        if "\n" in value:
+            raise ValueError(f"quebra de linha não permitida em {key}")
+        lines.append(f"{key}={value}")
+    lines.append(f"{MARKER_KEY}=true")
+    return "\n".join(lines) + "\n"
+
+
+@dataclass
+class Result:
+    ok: bool = True
+    steps: list[str] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+
+    def add(self, text: str) -> None:
+        self.steps.append(text)
+
+    def fail(self, text: str) -> None:
+        self.ok = False
+        self.errors.append(text)
+
+    def text(self) -> str:
+        out = list(self.steps)
+        out += [f"ERRO: {e}" for e in self.errors]
+        return "\n".join(out)
+
+
+def write_owned_file(path: Path, content: str, dry_run: bool, result: Result) -> None:
+    """Escreve só se o arquivo não existir ou já for do projeto."""
+    if path.exists() and not is_ours(path):
+        result.fail(f"{path} já existe e não foi criado pelo Modo TV; não vou sobrescrever.")
+        return
+    if path.exists() and path.read_text(errors="replace") == content:
+        result.add(f"sem mudanças: {path}")
+        return
+    if dry_run:
+        result.add(f"[simulação] criaria {path}")
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(content)
+    os.chmod(tmp, 0o644)
+    tmp.replace(path)
+    result.add(f"criado: {path}")
+    log_event(f"criado {path}")
+
+
+def remove_owned_file(path: Path, dry_run: bool, result: Result) -> None:
+    if not path.exists():
+        return
+    if not is_ours(path):
+        result.fail(f"{path} não é do Modo TV; deixei como está.")
+        return
+    if dry_run:
+        result.add(f"[simulação] removeria {path}")
+        return
+    path.unlink()
+    result.add(f"removido: {path}")
+    log_event(f"removido {path}")
+
+
+def create_launchers(keys: list[str], dry_run: bool = False) -> Result:
+    result = Result()
+    specs = launcher_specs()
+    for key in keys:
+        if key not in specs:
+            result.fail(f"atalho desconhecido: {key}")
+            continue
+        if key == "steam" and not shutil.which("steam"):
+            result.add("aviso: Steam não encontrada; o atalho só vai funcionar depois de instalar.")
+        content = render_desktop_file(specs[key], {"Categories": "Game;" if key == "steam" else "System;"})
+        write_owned_file(launcher_path(key), content, dry_run, result)
+    if not dry_run and shutil.which("kbuildsycoca6"):
+        run(["kbuildsycoca6"], timeout=30)
+    return result
+
+
+def remove_launchers(dry_run: bool = False) -> Result:
+    result = Result()
+    for key in launcher_specs():
+        remove_owned_file(launcher_path(key), dry_run, result)
+    if not result.steps and not result.errors:
+        result.add("nenhum atalho do Modo TV para remover")
+    return result
+
+
+def existing_launchers() -> list[str]:
+    return [k for k in launcher_specs() if is_ours(launcher_path(k))]
+
+
+def set_autostart(enabled: bool, dry_run: bool = False) -> Result:
+    result = Result()
+    path = autostart_path()
+    if not enabled:
+        remove_owned_file(path, dry_run, result)
+        return result
+    fields = {
+        "Name": "Modo TV (autostart)",
+        "Exec": desktop_exec([*self_command(), "--trocar", "tv", "--aguardar", "6"]),
+        "X-KDE-autostart-phase": "2",
+        "NoDisplay": "true",
+    }
+    write_owned_file(path, render_desktop_file(fields), dry_run, result)
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Ações administrativas (via pkexec + helper)
+# ---------------------------------------------------------------------------
+
+def helper_path() -> str:
+    return str(Path(__file__).resolve().parent.parent / "helper" / "modotv-root-helper")
+
+
+def root_install_command(packages: list[str]) -> list[str]:
+    bad = [p for p in packages if p not in ALLOWED_PACKAGES]
+    if bad:
+        raise ValueError(f"pacotes não permitidos: {', '.join(bad)}")
+    return ["pkexec", helper_path(), "install", *packages]
+
+
+def root_autologin_command(dm: str, session_file: str | None) -> list[str]:
+    if dm not in DM_CONF_DIRS:
+        raise ValueError(f"gerenciador de login não suportado: {dm}")
+    if session_file is None:
+        return ["pkexec", helper_path(), "autologin-clear", dm]
+    user = current_user()
+    return ["pkexec", helper_path(), "autologin-set", dm, user, session_file]
+
+
+def current_user() -> str:
+    import pwd
+
+    return pwd.getpwuid(os.getuid()).pw_name
+
+
+def plan_boot_mode(mode: str, dm: str | None) -> tuple[list[list[str]], Result]:
+    """Devolve (comandos root a rodar, resultado das partes sem root)."""
+    result = Result()
+    root_cmds: list[list[str]] = []
+    if mode not in BOOT_MODES:
+        result.fail(f"modo desconhecido: {mode}")
+        return root_cmds, result
+    if mode != "desktop" and dm not in DM_CONF_DIRS:
+        result.fail(
+            f"gerenciador de login '{dm or 'nenhum'}' não é suportado; "
+            "suportados: SDDM e Plasma Login Manager."
+        )
+        return root_cmds, result
+    if mode == "tv-session":
+        session = find_bigscreen_session_file()
+        if not session:
+            result.fail("sessão do Bigscreen não encontrada; instale o plasma-bigscreen primeiro.")
+            return root_cmds, result
+        root_cmds.append(root_autologin_command(dm, session))
+    elif mode == "desktop+tv":
+        session = find_desktop_session_file()
+        if not session:
+            result.fail("sessão Plasma (Wayland) não encontrada.")
+            return root_cmds, result
+        root_cmds.append(root_autologin_command(dm, session))
+    elif dm in DM_CONF_DIRS and read_dm_autologin(dm)["ours"]:
+        root_cmds.append(root_autologin_command(dm, None))
+    return root_cmds, result
+
+
+# ---------------------------------------------------------------------------
+# Troca de interface
+# ---------------------------------------------------------------------------
+
+class SwitchLocked(RuntimeError):
+    pass
+
+
+def _lock():
+    base = runtime_dir() or Path("/tmp")
+    handle = open(base / f"{APP_ID}.lock", "w")  # noqa: SIM115 - mantido aberto até o fim
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError as exc:
+        handle.close()
+        raise SwitchLocked("já existe uma troca em andamento") from exc
+    return handle
+
+
+def switch_commands(target: str) -> list[list[str]]:
+    if target == "tv":
+        swap = swap_session_command()
+        if swap:
+            return [[swap]]
+        return [["plasmashell", "--replace", "-p", find_bigscreen_shell_id()]]
+    if target == "desktop":
+        return [["plasmashell", "--replace", "-p", DESKTOP_SHELL_ID]]
+    raise ValueError(f"destino inválido: {target}")
+
+
+def check_session_ready() -> list[str]:
+    problems = []
+    info = session_info()
+    if info["type"] != "wayland":
+        problems.append(f"sessão não é Wayland (XDG_SESSION_TYPE={info['type'] or 'vazio'})")
+    if not info["runtime_dir"]:
+        problems.append("XDG_RUNTIME_DIR ausente")
+    if not info["dbus"]:
+        problems.append("sem acesso ao D-Bus da sessão")
+    return problems
+
+
+def switch(target: str, dry_run: bool = False, wait_confirm: float = 12.0) -> Result:
+    result = Result()
+    if target == "alternar":
+        target = "desktop" if current_shell() == "tv" else "tv"
+    problems = check_session_ready()
+    if problems:
+        for p in problems:
+            result.fail(p)
+        return result
+    if target == "tv" and pkg_version("plasma-bigscreen") is None:
+        result.fail("plasma-bigscreen não está instalado")
+        return result
+    if current_shell() == target:
+        result.add(f"já está em: {'Modo TV' if target == 'tv' else 'Desktop'}")
+        return result
+
+    cmds = switch_commands(target)
+    if dry_run:
+        for cmd in cmds:
+            result.add("[simulação] " + shlex.join(cmd))
+        return result
+
+    try:
+        lock = _lock()
+    except SwitchLocked as exc:
+        result.fail(str(exc))
+        return result
+    try:
+        for cmd in cmds:
+            result.add("executando: " + shlex.join(cmd))
+            spawn_detached(cmd)
+        deadline = time.monotonic() + wait_confirm
+        while time.monotonic() < deadline:
+            time.sleep(0.5)
+            if current_shell() == target:
+                result.add("troca confirmada")
+                log_event(f"troca para {target} confirmada")
+                return result
+        result.fail("a troca não foi confirmada a tempo")
+        log_event(f"troca para {target} NÃO confirmada")
+        if target == "tv":
+            result.add("tentando restaurar o Desktop…")
+            spawn_detached(switch_commands("desktop")[0])
+    finally:
+        lock.close()
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Registro e diagnóstico
+# ---------------------------------------------------------------------------
+
+def log_event(text: str) -> None:
+    try:
+        logs = state_dir() / "logs"
+        logs.mkdir(parents=True, exist_ok=True)
+        stamp = _dt.datetime.now().isoformat(timespec="seconds")
+        with open(logs / "modo-tv.log", "a") as fh:
+            fh.write(f"{stamp} {text}\n")
+    except OSError:
+        pass
+
+
+def collect_status(check_repo: bool = False) -> dict:
+    dm = display_manager()
+    autologin = read_dm_autologin(dm)
+    packages = []
+    for spec in PACKAGES:
+        version = pkg_version(spec["name"])
+        entry = {**spec, "version": version or "", "installed": version is not None}
+        if check_repo and version is None:
+            entry["available"] = pkg_available(spec["name"])
+        else:
+            entry["available"] = True
+        packages.append(entry)
+    return {
+        "plasma": plasma_version() or "",
+        "session": session_info(),
+        "shell": current_shell(),
+        "dm": dm or "",
+        "dm_supported": dm in DM_CONF_DIRS,
+        "boot_mode": boot_mode(dm),
+        "autologin_ours": autologin["ours"] or {},
+        "autologin_others": autologin["others"],
+        "bigscreen_session": find_bigscreen_session_file() or "",
+        "swap_session": swap_session_command() or "",
+        "inputhandler": inputhandler_running(),
+        "controllers": controllers(),
+        "packages": packages,
+        "launchers": existing_launchers(),
+        "autostart": is_ours(autostart_path()),
+    }
+
+
+def diagnostic_report() -> str:
+    st = collect_status(check_repo=False)
+    sess = st["session"]
+
+    def yn(v: bool) -> str:
+        return "sim" if v else "não"
+
+    lines = [
+        "# Diagnóstico do Modo TV",
+        "",
+        f"Gerado em {_dt.datetime.now().isoformat(timespec='seconds')}. Revise antes de compartilhar.",
+        "",
+        "## Sistema",
+        f"- Plasma: {st['plasma'] or 'não encontrado'}",
+        f"- Sessão: {sess['type'] or '?'} ({sess['desktop'] or '?'})",
+        f"- XDG_RUNTIME_DIR: {yn(sess['runtime_dir'])} · D-Bus: {yn(sess['dbus'])}",
+        f"- Interface atual: {st['shell']}",
+        f"- Gerenciador de login: {st['dm'] or 'não detectado'} (suportado: {yn(st['dm_supported'])})",
+        f"- Modo ao ligar: {BOOT_MODES.get(st['boot_mode'], st['boot_mode'])}",
+        "",
+        "## Pacotes",
+    ]
+    for p in st["packages"]:
+        lines.append(f"- {p['name']}: {p['version'] or 'não instalado'}")
+    lines += [
+        "",
+        "## Bigscreen",
+        f"- Sessão de login: {st['bigscreen_session'] or 'não encontrada'}",
+        f"- plasma-bigscreen-swap-session: {st['swap_session'] or 'não encontrado'}",
+        f"- Shell Bigscreen: {find_bigscreen_shell_id()}",
+        f"- Tradutor de controle (inputhandler) rodando: {yn(st['inputhandler'])}",
+        "- Controles detectados: " + (", ".join(st["controllers"]) or "nenhum"),
+        "",
+        "## Login automático",
+    ]
+    if st["autologin_ours"]:
+        a = st["autologin_ours"]
+        lines.append(f"- Do Modo TV: {a['file']} → {a['session']}")
+    for a in st["autologin_others"]:
+        lines.append(f"- Outro: {a['file']} → {a['session'] or '(sem sessão)'}")
+    if not st["autologin_ours"] and not st["autologin_others"]:
+        lines.append("- nenhum")
+    lines += ["", "## Arquivos do Modo TV"]
+    for key in st["launchers"]:
+        lines.append(f"- {launcher_path(key)}")
+    if st["autostart"]:
+        lines.append(f"- {autostart_path()}")
+    if not st["launchers"] and not st["autostart"]:
+        lines.append("- nenhum")
+
+    lines += ["", "## plasmashell", "```"]
+    lines += plasmashell_cmdlines() or ["(não está rodando)"]
+    _, helptext = run(["plasmashell", "--help"])
+    useful = [ln for ln in helptext.splitlines() if re.search(r"--replace|-p,|--shell", ln)]
+    lines += useful or ["(--help sem opções -p/--replace reconhecíveis)"]
+    _, unit = run(["systemctl", "--user", "is-active", "plasma-plasmashell.service"])
+    lines += [f"plasma-plasmashell.service: {unit or '?'}", "```"]
+
+    log = state_dir() / "logs" / "modo-tv.log"
+    if log.exists():
+        tail = log.read_text(errors="replace").splitlines()[-15:]
+        lines += ["", "## Últimos eventos", "```", *tail, "```"]
+    return "\n".join(lines) + "\n"
+
+
+def save_diagnostic(text: str) -> Path:
+    out_dir = state_dir()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    path = out_dir / f"diagnostico-{_dt.datetime.now():%Y%m%d-%H%M%S}.md"
+    path.write_text(text)
+    return path
