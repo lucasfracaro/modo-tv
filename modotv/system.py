@@ -681,7 +681,12 @@ def check_session_ready() -> list[str]:
     return problems
 
 
-def switch(target: str, dry_run: bool = False, wait_confirm: float = 12.0) -> Result:
+# Na primeira troca o plasma-bigscreen-envmanager aplica as configurações
+# antes de abrir o shell, o que passou de 12 s num notebook real.
+SWITCH_TIMEOUT = 30.0
+
+
+def switch(target: str, dry_run: bool = False, wait_confirm: float = SWITCH_TIMEOUT) -> Result:
     result = Result()
     if target == "alternar":
         target = "desktop" if current_shell() == "tv" else "tv"
