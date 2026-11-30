@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  testes:
+    runs-on: ubuntu-latest
+    # Mesmo sistema de destino do app (CachyOS é baseado no Arch).
+    container: archlinux:latest
+    steps:
+      - name: Dependências
+        run: pacman -Syu --noconfirm --needed git python python-pytest pyside6 shellcheck noto-fonts
+
+      - uses: actions/checkout@v4
+
+      - name: Testes (pytest)
+        run: python -m pytest -q tests/
+
+      - name: shellcheck
+        run: shellcheck install.sh uninstall.sh helper/modotv-root-helper
+
+      - name: Renderização das páginas (falha se o QML emitir avisos)
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python tests/render_pages.py capturas 1280x760 1920x1010 900x500
+
+      - name: Capturas das páginas
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: capturas
+          path: capturas/
+          if-no-files-found: ignore
