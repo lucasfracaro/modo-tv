@@ -12,7 +12,10 @@ ScrollView {
     signal backToMenu()
 
     contentWidth: availableWidth
+    contentHeight: body.implicitHeight + Math.round(24 * s)
     ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+    // Barra sempre visível quando há mais conteúdo (o Breeze a esconde até rolar).
+    ScrollBar.vertical.policy: contentHeight > availableHeight ? ScrollBar.AlwaysOn : ScrollBar.AlwaysOff
     clip: true
 
     function isInside(item) {

@@ -7,8 +7,12 @@ ApplicationWindow {
     required property var backend
     property bool startFullScreen: false
 
-    // Escala para TV: cresce com a janela, nunca abaixo de 1.
-    readonly property real s: Math.max(1, Math.min(width / 1280, height / 720))
+    // Escala: em tela cheia (TV) cresce com a tela, nunca abaixo de 1.
+    // Em janela (monitor/notebook, visto de perto) fica menor e não cresce
+    // ao maximizar; só diminui um pouco se a janela for pequena.
+    readonly property bool tvLayout: visibility === Window.FullScreen
+    readonly property real s: tvLayout ? Math.max(1, Math.min(width / 1280, height / 720))
+                                       : Math.max(0.65, Math.min(0.8, width / 1600))
     readonly property color accent: palette.highlight
     readonly property color fg: palette.windowText
     readonly property var st: backend.status
@@ -189,7 +193,8 @@ ApplicationWindow {
                     }
                 }
 
-                RowLayout {
+                Flow {
+                    Layout.fillWidth: true
                     spacing: Math.round(16 * s)
                     TvButton {
                         text: "📺  Entrar no Modo TV agora"
@@ -370,7 +375,8 @@ ApplicationWindow {
                         }
                     }
                 }
-                RowLayout {
+                Flow {
+                    Layout.fillWidth: true
                     spacing: Math.round(16 * s)
                     TvButton {
                         text: "➕  Criar / atualizar atalhos"
@@ -420,7 +426,8 @@ ApplicationWindow {
                 subtitle: "Gera um relatório com versões, sessão, controles e arquivos do Modo TV. Não inclui senhas nem arquivos pessoais; revise antes de compartilhar."
                 onBackToMenu: win.backToMenu()
 
-                RowLayout {
+                Flow {
+                    Layout.fillWidth: true
                     spacing: Math.round(16 * s)
                     TvButton { text: "🩺  Gerar relatório"; onClicked: backend.makeReport() }
                     TvButton {
