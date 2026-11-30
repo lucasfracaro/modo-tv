@@ -105,10 +105,18 @@ def test_read_dm_autologin_and_boot_mode(home, tmp_path, monkeypatch):
     conf_dir = tmp_path / "sddm.conf.d"
     conf_dir.mkdir()
     monkeypatch.setitem(system.DM_CONF_DIRS, "sddm", str(conf_dir))
+    main_conf = tmp_path / "sddm.conf"
+    monkeypatch.setitem(system.DM_MAIN_CONFS, "sddm", str(main_conf))
     (conf_dir / "kde_settings.conf").write_text("[Autologin]\nUser=ana\nSession=plasma\n")
     info = system.read_dm_autologin("sddm")
     assert info["ours"] is None and len(info["others"]) == 1
     assert system.boot_mode("sddm") == "desktop"
+
+    # O arquivo principal também é lido, e vem primeiro na lista.
+    main_conf.write_text("[Autologin]\nSession=plasma\n")
+    others = system.read_dm_autologin("sddm")["others"]
+    assert [o["file"] for o in others] == [str(main_conf), str(conf_dir / "kde_settings.conf")]
+    main_conf.unlink()
 
     (conf_dir / system.DM_CONF_NAME).write_text(
         "# Criado pelo Modo TV\n[Autologin]\nUser=ana\nSession=plasma-bigscreen-wayland.desktop\n")

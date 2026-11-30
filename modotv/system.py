@@ -34,6 +34,11 @@ DM_CONF_DIRS = {
     "sddm": "/etc/sddm.conf.d",
     "plasmalogin": "/etc/plasmalogin.conf.d",
 }
+# Arquivo principal de cada gerenciador; é lido por último e tem prioridade.
+DM_MAIN_CONFS = {
+    "sddm": "/etc/sddm.conf",
+    "plasmalogin": "/etc/plasmalogin.conf",
+}
 WAYLAND_SESSIONS = "/usr/share/wayland-sessions"
 PLASMA_SHELLS = "/usr/share/plasma/shells"
 DESKTOP_SHELL_ID = "org.kde.plasma.desktop"
@@ -275,8 +280,8 @@ def read_dm_autologin(dm: str | None) -> dict:
     conf_dir = DM_CONF_DIRS[dm]
     ours = os.path.join(conf_dir, DM_CONF_NAME)
     candidates = sorted(glob.glob(os.path.join(conf_dir, "*.conf")))
-    main_conf = f"/etc/{dm}.conf"
-    if os.path.exists(main_conf):
+    main_conf = DM_MAIN_CONFS.get(dm, "")
+    if main_conf and os.path.exists(main_conf):
         candidates.insert(0, main_conf)
     for path in candidates:
         section = parse_ini_section(path, "Autologin")
