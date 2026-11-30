@@ -292,7 +292,16 @@ def test_switch_dry_run_desktop_mentions_inputhandler(monkeypatch):
     monkeypatch.setattr(system, "check_session_ready", lambda: [])
     monkeypatch.setattr(system, "current_shell", lambda: "tv")
     res = system.switch("desktop", dry_run=True)
-    assert res.steps[0] == "[simulação] pkill -f plasma-bigscreen-inputhandler"
+    assert res.steps[0] == "[simulação] " + system.shlex.join(system.INPUTHANDLER_STOP)
+
+
+def test_inputhandler_pattern_is_anchored():
+    import re
+    pattern = re.compile(system.INPUTHANDLER_PATTERN)
+    assert pattern.search("plasma-bigscreen-inputhandler")
+    assert pattern.search("/usr/bin/plasma-bigscreen-inputhandler --x")
+    assert not pattern.search("zsh -c pkill -f plasma-bigscreen-inputhandler")
+    assert not pattern.search("grep plasma-bigscreen-inputhandler")
 
 
 def test_switch_refuses_outside_wayland(monkeypatch):

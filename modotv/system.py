@@ -283,7 +283,7 @@ def current_shell() -> str:
 
 
 def inputhandler_running() -> bool:
-    code, _ = run(["pgrep", "-f", "plasma-bigscreen-inputhandler"])
+    code, _ = run(["pgrep", "-f", INPUTHANDLER_PATTERN])
     return code == 0
 
 
@@ -726,7 +726,10 @@ def desktop_env(base: dict[str, str] | None = None) -> dict[str, str]:
     return env
 
 
-INPUTHANDLER_STOP = ["pkill", "-f", "plasma-bigscreen-inputhandler"]
+# Ancorado no início da linha de comando: sem o ^, o -f também pegaria
+# qualquer shell, editor ou grep que tivesse esse nome nos argumentos.
+INPUTHANDLER_PATTERN = r"^(/usr/bin/)?plasma-bigscreen-inputhandler( |$)"
+INPUTHANDLER_STOP = ["pkill", "-f", INPUTHANDLER_PATTERN]
 
 
 def stop_inputhandler() -> None:
