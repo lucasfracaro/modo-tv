@@ -206,3 +206,13 @@ def test_helper_rejects_root_autologin():
         pytest.skip("só verificável rodando como root")
     proc = _helper("autologin-set", "sddm", "root", "plasma.desktop")
     assert proc.returncode == 2
+
+
+def test_failure_summary_hints():
+    pytest.importorskip("PySide6")
+    from modotv.backend import failure_summary
+
+    out = ["error: failed retrieving file 'x.pkg.tar.zst' from mirror : The requested URL returned error: 404"]
+    assert "pacman -Syu" in failure_summary(out, 1)
+    assert "outro programa" in failure_summary(["error: failed to init transaction (unable to lock database)"], 1)
+    assert failure_summary([], 126) == "autorização negada ou cancelada"

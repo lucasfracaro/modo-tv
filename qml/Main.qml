@@ -263,6 +263,13 @@ ApplicationWindow {
                         backend.installPackages(names)
                     }
                 }
+                LogView {
+                    visible: backend.log.length > 0
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: Math.round(240 * s)
+                    followEnd: true
+                    text: backend.log
+                }
             }
 
             // --------------------------------------------- Ao ligar o PC
@@ -422,29 +429,17 @@ ApplicationWindow {
                         onClicked: backend.copyText(backend.report)
                     }
                 }
-                TextArea {
+                LogView {
                     Layout.fillWidth: true
                     Layout.preferredHeight: Math.round(320 * s)
-                    readOnly: true
-                    wrapMode: TextEdit.Wrap
-                    font.family: "monospace"
-                    font.pixelSize: Math.round(15 * s)
                     text: backend.report || "Nenhum relatório ainda."
-                    Keys.onEscapePressed: win.backToMenu()
-                    FocusRing {}
                 }
                 Label { text: "Registro de atividades"; font.bold: true; font.pixelSize: Math.round(22 * s) }
-                TextArea {
+                LogView {
                     Layout.fillWidth: true
-                    Layout.preferredHeight: Math.round(220 * s)
-                    readOnly: true
-                    wrapMode: TextEdit.Wrap
-                    font.family: "monospace"
-                    font.pixelSize: Math.round(15 * s)
+                    Layout.preferredHeight: Math.round(260 * s)
+                    followEnd: true
                     text: backend.log || "Nada por enquanto."
-                    onTextChanged: cursorPosition = length
-                    Keys.onEscapePressed: win.backToMenu()
-                    FocusRing {}
                 }
             }
 

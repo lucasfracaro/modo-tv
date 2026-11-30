@@ -14,6 +14,13 @@ from . import system
 
 def failure_summary(lines: list[str], code: int) -> str:
     """Escolhe a linha de saída que melhor explica uma falha."""
+    joined = "\n".join(lines).lower()
+    if "failed retrieving file" in joined or "returned error: 404" in joined:
+        return "a lista de pacotes está desatualizada. Atualize o sistema (sudo pacman -Syu) e tente de novo."
+    if "unable to lock database" in joined or "could not lock database" in joined:
+        return "outro programa está usando o pacman. Espere ele terminar e tente de novo."
+    if "conflicting files" in joined or "conflicting dependencies" in joined or "breaks dependency" in joined:
+        return "conflito de pacotes. Atualize o sistema (sudo pacman -Syu) e tente de novo."
     keys = ("error", "erro", "falha", "failed", "not authorized", "modotv-root-helper:", "could not", "unable")
     for line in reversed(lines):
         if any(k in line.lower() for k in keys):
