@@ -12,6 +12,17 @@ from PySide6.QtGui import QGuiApplication
 from . import system
 
 
+def failure_summary(lines: list[str], code: int) -> str:
+    """Escolhe a linha de saída que melhor explica uma falha."""
+    keys = ("error", "erro", "falha", "failed", "not authorized", "modotv-root-helper:", "could not", "unable")
+    for line in reversed(lines):
+        if any(k in line.lower() for k in keys):
+            return line[:160]
+    if code in (126, 127):
+        return "autorização negada ou cancelada"
+    return (lines[-1][:160] if lines else f"código {code}") + " (detalhes em Diagnóstico)"
+
+
 class Backend(QObject):
     statusChanged = Signal()
     logChanged = Signal()
@@ -123,9 +134,14 @@ class Backend(QObject):
         self._append("$ " + shlex.join(cmd))
         proc = QProcess(self)
         proc.setProcessChannelMode(QProcess.MergedChannels)
-        proc.readyReadStandardOutput.connect(
-            lambda: self._append(bytes(proc.readAllStandardOutput()).decode(errors="replace").rstrip())
-        )
+        self._proc_output = []
+
+        def on_output():
+            text = bytes(proc.readAllStandardOutput()).decode(errors="replace").rstrip()
+            self._proc_output += [ln.strip() for ln in text.splitlines() if ln.strip()]
+            self._append(text)
+
+        proc.readyReadStandardOutput.connect(on_output)
         proc.finished.connect(lambda code, _status: self._on_finished(code))
         proc.errorOccurred.connect(lambda _err: self._append(f"falha ao iniciar: {cmd[0]}"))
         self._proc = proc
@@ -139,7 +155,7 @@ class Backend(QObject):
             self._append("Autorização negada ou cancelada.")
         else:
             self._append(f"o comando terminou com código {code}")
-        self.message.emit("A tarefa falhou; veja o registro.", True)
+        self.message.emit("Falhou: " + failure_summary(getattr(self, "_proc_output", []), code), True)
         self._queue.clear()
         after, self._after_queue = self._after_queue, None
         self._proc = None
