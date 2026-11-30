@@ -135,7 +135,7 @@ def run(cmd: list[str], timeout: float = 8.0) -> tuple[int, str]:
         return 126, str(exc)
 
 
-def spawn_detached(cmd: list[str]) -> None:
+def spawn_detached(cmd: list[str], env: dict[str, str] | None = None) -> None:
     """Inicia um processo que sobrevive ao fim deste programa.
 
     Preferimos systemd-run --user --scope, que coloca o processo numa unidade
@@ -155,6 +155,7 @@ def spawn_detached(cmd: list[str]) -> None:
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         start_new_session=True,
+        env=env,
     )
 
 
@@ -630,6 +631,44 @@ def switch_commands(target: str) -> list[list[str]]:
     raise ValueError(f"destino inválido: {target}")
 
 
+# Variáveis que o plasma-bigscreen-common-env define para o shell de TV.
+BIGSCREEN_ENV_VARS = (
+    "PLASMA_DEFAULT_SHELL",
+    "PLASMA_PLATFORM",
+    "QT_FILE_SELECTORS",
+    "PLASMA_BIGSCREEN_LAUNCH_REASON",
+    "KWIN_IM_SHOW_ALWAYS",
+    "QT_ENABLE_GLYPH_CACHE_WORKAROUND",
+)
+
+
+def desktop_env(base: dict[str, str] | None = None) -> dict[str, str]:
+    """Ambiente sem as variáveis do Bigscreen.
+
+    Quem roda dentro do modo TV herda essas variáveis; sem limpá-las, o
+    plasmashell do Desktop abriria com configurações de TV e o
+    swap-session acharia que já está no Bigscreen.
+    """
+    env = dict(os.environ if base is None else base)
+    for key in BIGSCREEN_ENV_VARS:
+        env.pop(key, None)
+    dirs = [d for d in env.get("XDG_CONFIG_DIRS", "").split(":")
+            if d and os.path.basename(d.rstrip("/")) != "plasma-bigscreen"]
+    if dirs:
+        env["XDG_CONFIG_DIRS"] = ":".join(dirs)
+    else:
+        env.pop("XDG_CONFIG_DIRS", None)
+    return env
+
+
+INPUTHANDLER_STOP = ["pkill", "-f", "plasma-bigscreen-inputhandler"]
+
+
+def stop_inputhandler() -> None:
+    """Encerra o tradutor de controle do Bigscreen (não é usado no Desktop)."""
+    run(INPUTHANDLER_STOP)
+
+
 def check_session_ready() -> list[str]:
     problems = []
     info = session_info()
@@ -656,13 +695,20 @@ def switch(target: str, dry_run: bool = False, wait_confirm: float = 12.0) -> Re
         return result
     if current_shell() == target:
         result.add(f"já está em: {'Modo TV' if target == 'tv' else 'Desktop'}")
+        if target == "desktop" and not dry_run and inputhandler_running():
+            # Sobra de uma troca antiga: o tradutor de controle ficou rodando.
+            stop_inputhandler()
+            result.add("tradutor de controle do Bigscreen encerrado")
         return result
 
     cmds = switch_commands(target)
     if dry_run:
+        if target == "desktop":
+            result.add("[simulação] " + shlex.join(INPUTHANDLER_STOP))
         for cmd in cmds:
             result.add("[simulação] " + shlex.join(cmd))
         return result
+    env = desktop_env()
 
     try:
         lock = _lock()
@@ -670,9 +716,12 @@ def switch(target: str, dry_run: bool = False, wait_confirm: float = 12.0) -> Re
         result.fail(str(exc))
         return result
     try:
+        if target == "desktop":
+            result.add("executando: " + shlex.join(INPUTHANDLER_STOP))
+            stop_inputhandler()
         for cmd in cmds:
             result.add("executando: " + shlex.join(cmd))
-            spawn_detached(cmd)
+            spawn_detached(cmd, env=env)
         deadline = time.monotonic() + wait_confirm
         while time.monotonic() < deadline:
             time.sleep(0.5)
@@ -684,7 +733,8 @@ def switch(target: str, dry_run: bool = False, wait_confirm: float = 12.0) -> Re
         log_event(f"troca para {target} NÃO confirmada")
         if target == "tv":
             result.add("tentando restaurar o Desktop…")
-            spawn_detached(switch_commands("desktop")[0])
+            stop_inputhandler()
+            spawn_detached(switch_commands("desktop")[0], env=env)
     finally:
         lock.close()
     return result

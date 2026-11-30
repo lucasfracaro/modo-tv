@@ -169,6 +169,84 @@ def test_switch_fallback_and_desktop(monkeypatch):
     assert system.switch_commands("desktop") == [["plasmashell", "--replace", "-p", "org.kde.plasma.desktop"]]
 
 
+def test_desktop_env_strips_bigscreen():
+    base = {
+        "HOME": "/home/ana",
+        "PLASMA_DEFAULT_SHELL": "org.kde.plasma.bigscreen",
+        "PLASMA_PLATFORM": "mediacenter",
+        "QT_FILE_SELECTORS": "mediacenter",
+        "PLASMA_BIGSCREEN_LAUNCH_REASON": "swap",
+        "KWIN_IM_SHOW_ALWAYS": "1",
+        "XDG_CONFIG_DIRS": "/home/ana/.config/plasma-bigscreen:/etc/xdg",
+    }
+    env = system.desktop_env(base)
+    assert env == {"HOME": "/home/ana", "XDG_CONFIG_DIRS": "/etc/xdg"}
+    assert "XDG_CONFIG_DIRS" not in system.desktop_env({"XDG_CONFIG_DIRS": "/x/plasma-bigscreen/"})
+    assert base["PLASMA_PLATFORM"] == "mediacenter"  # não altera o original
+
+
+def _fake_switch_env(monkeypatch, tmp_path, shells):
+    """Prepara switch() sem tocar no sistema; devolve o registro das chamadas."""
+    calls = {"run": [], "spawn": []}
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    monkeypatch.setenv("PLASMA_DEFAULT_SHELL", "org.kde.plasma.bigscreen")
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setattr(system, "check_session_ready", lambda: [])
+    monkeypatch.setattr(system, "pkg_version", lambda name: "6.8.3-1")
+    monkeypatch.setattr(system, "swap_session_command", lambda: "/usr/bin/plasma-bigscreen-swap-session")
+    monkeypatch.setattr(system.time, "sleep", lambda s: None)
+    monkeypatch.setattr(system, "run", lambda cmd, timeout=8.0: (calls["run"].append(cmd), (0, ""))[1])
+    monkeypatch.setattr(system, "spawn_detached", lambda cmd, env=None: calls["spawn"].append((cmd, env)))
+    seq = iter(shells)
+    last = {"v": shells[-1]}
+
+    def shell():
+        last["v"] = next(seq, last["v"])
+        return last["v"]
+    monkeypatch.setattr(system, "current_shell", shell)
+    return calls
+
+
+def test_switch_to_desktop_stops_inputhandler_and_cleans_env(monkeypatch, tmp_path):
+    calls = _fake_switch_env(monkeypatch, tmp_path, ["tv", "desktop"])
+    res = system.switch("desktop", wait_confirm=5)
+    assert res.ok, res.errors
+    assert calls["run"] == [system.INPUTHANDLER_STOP]
+    (cmd, env), = calls["spawn"]
+    assert cmd == ["plasmashell", "--replace", "-p", "org.kde.plasma.desktop"]
+    assert "PLASMA_DEFAULT_SHELL" not in env
+
+
+def test_switch_to_tv_uses_clean_env(monkeypatch, tmp_path):
+    calls = _fake_switch_env(monkeypatch, tmp_path, ["desktop", "tv"])
+    res = system.switch("tv", wait_confirm=5)
+    assert res.ok, res.errors
+    assert calls["run"] == []
+    (cmd, env), = calls["spawn"]
+    assert cmd == ["/usr/bin/plasma-bigscreen-swap-session"]
+    assert "PLASMA_DEFAULT_SHELL" not in env
+
+
+def test_switch_tv_timeout_restores_desktop(monkeypatch, tmp_path):
+    calls = _fake_switch_env(monkeypatch, tmp_path, ["desktop"])
+    clock = iter(range(0, 1000))
+    monkeypatch.setattr(system.time, "monotonic", lambda: next(clock))
+    res = system.switch("tv", wait_confirm=3)
+    assert not res.ok
+    assert calls["run"] == [system.INPUTHANDLER_STOP]
+    assert [c for c, _ in calls["spawn"]] == [
+        ["/usr/bin/plasma-bigscreen-swap-session"],
+        ["plasmashell", "--replace", "-p", "org.kde.plasma.desktop"],
+    ]
+
+
+def test_switch_dry_run_desktop_mentions_inputhandler(monkeypatch):
+    monkeypatch.setattr(system, "check_session_ready", lambda: [])
+    monkeypatch.setattr(system, "current_shell", lambda: "tv")
+    res = system.switch("desktop", dry_run=True)
+    assert res.steps[0] == "[simulação] pkill -f plasma-bigscreen-inputhandler"
+
+
 def test_switch_refuses_outside_wayland(monkeypatch):
     monkeypatch.setenv("XDG_SESSION_TYPE", "tty")
     res = system.switch("tv", dry_run=True)
