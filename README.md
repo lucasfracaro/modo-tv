@@ -24,7 +24,7 @@ O **modo simulação** (caixa na página Início, ou `modo-tv --simular`) mostra
 ## Instalação
 
 ```bash
-git clone <seu-repo> modo-tv && cd modo-tv
+git clone https://github.com/lucasfracaro/modo-tv && cd modo-tv
 bash install.sh --simular   # opcional: só mostra o que faria
 bash install.sh
 ```
