@@ -138,12 +138,15 @@ def run(cmd: list[str], timeout: float = 8.0) -> tuple[int, str]:
 def spawn_detached(cmd: list[str]) -> None:
     """Inicia um processo que sobrevive ao fim deste programa.
 
-    Preferimos systemd-run --user, que coloca o processo numa unidade
-    própria (não morre junto com a janela/terminal que o iniciou).
+    Preferimos systemd-run --user --scope, que coloca o processo numa unidade
+    própria (não morre junto com a janela/terminal que o iniciou). Tem que ser
+    um scope, não um serviço: o plasma-bigscreen-swap-session abre o
+    plasmashell em segundo plano e sai, e num serviço o systemd mataria esse
+    plasmashell junto com o script.
     """
     if shutil.which("systemd-run") and os.environ.get("DBUS_SESSION_BUS_ADDRESS"):
         unit = f"modo-tv-{int(time.time())}"
-        full = ["systemd-run", "--user", "--collect", "--quiet", f"--unit={unit}", "--", *cmd]
+        full = ["systemd-run", "--user", "--scope", "--collect", "--quiet", f"--unit={unit}", "--", *cmd]
     else:
         full = cmd
     subprocess.Popen(  # noqa: S603 - lista fixa, sem shell
@@ -226,22 +229,54 @@ def plasmashell_cmdlines() -> list[str]:
     return out.splitlines() if code == 0 else []
 
 
+def process_env(pid: str) -> dict[str, str]:
+    """Ambiente de um processo do próprio usuário ({} se não der para ler)."""
+    try:
+        raw = Path(f"/proc/{pid}/environ").read_bytes()
+    except OSError:
+        return {}
+    env = {}
+    for item in raw.split(b"\0"):
+        key, sep, value = item.partition(b"=")
+        if sep:
+            env[key.decode(errors="replace")] = value.decode(errors="replace")
+    return env
+
+
+def shell_plugin(line: str) -> str:
+    """Shell de uma linha do 'pgrep -a plasmashell' ('' se for o padrão).
+
+    O -p explícito vale primeiro. Sem ele, o plasmashell usa a variável
+    PLASMA_DEFAULT_SHELL, que é como o plasma-bigscreen-swap-session abre a TV.
+    """
+    parts = line.split()
+    for i, arg in enumerate(parts):
+        if arg in ("-p", "--shell-plugin") and i + 1 < len(parts):
+            return parts[i + 1]
+        if arg.startswith("--shell-plugin="):
+            return arg.split("=", 1)[1]
+    if parts and parts[0].isdigit():
+        return process_env(parts[0]).get("PLASMA_DEFAULT_SHELL", "")
+    return ""
+
+
 def current_shell() -> str:
     """'tv', 'desktop' ou 'nenhum'.
 
-    A prova é o processo plasmashell em execução (com -p ...bigscreen) ou a
-    sessão nativa do Bigscreen. Arquivos de estado não são usados como prova.
+    A prova é o processo plasmashell em execução (com -p ...bigscreen ou
+    PLASMA_DEFAULT_SHELL de Bigscreen) ou a sessão nativa do Bigscreen.
+    Arquivos de estado não são usados como prova.
     """
     lines = plasmashell_cmdlines()
     if not lines:
         return "nenhum"
-    if any("bigscreen" in line for line in lines):
+    plugins = [shell_plugin(line) for line in lines]
+    if any("bigscreen" in p for p in plugins):
         return "tv"
+    if any(p == DESKTOP_SHELL_ID for p in plugins):
+        return "desktop"
     if "bigscreen" in session_info()["desktop"].lower():
-        # Sessão nativa sem -p explícito: o shell padrão é o Bigscreen,
-        # a menos que alguém tenha trocado para o desktop com -p.
-        if any(DESKTOP_SHELL_ID in line for line in lines):
-            return "desktop"
+        # Sessão nativa sem shell explícito: o padrão é o Bigscreen.
         return "tv"
     return "desktop"
 

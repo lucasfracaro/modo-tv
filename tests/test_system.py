@@ -177,6 +177,20 @@ def test_switch_refuses_outside_wayland(monkeypatch):
 
 def test_current_shell_detection(monkeypatch):
     monkeypatch.setenv("XDG_SESSION_DESKTOP", "KDE")
+    envs: dict[str, dict] = {}
+    monkeypatch.setattr(system, "process_env", lambda pid: envs.get(pid, {}))
+
+    # Troca feita pelo plasma-bigscreen-swap-session: sem -p, só a variável.
+    swap_line = "456 /usr/bin/plasmashell --replace"
+    envs["456"] = {"PLASMA_DEFAULT_SHELL": "org.kde.plasma.bigscreen"}
+    monkeypatch.setattr(system, "plasmashell_cmdlines", lambda: [swap_line])
+    assert system.current_shell() == "tv"
+    # -p explícito vence a variável herdada.
+    monkeypatch.setattr(system, "plasmashell_cmdlines",
+                        lambda: ["456 /usr/bin/plasmashell --replace -p org.kde.plasma.desktop"])
+    assert system.current_shell() == "desktop"
+    envs.clear()
+
     tv_line = "123 /usr/bin/plasmashell -p org.kde.plasma.bigscreen"
     monkeypatch.setattr(system, "plasmashell_cmdlines", lambda: [tv_line])
     assert system.current_shell() == "tv"
