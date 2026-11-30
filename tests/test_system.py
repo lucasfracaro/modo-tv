@@ -169,6 +169,40 @@ def test_switch_fallback_and_desktop(monkeypatch):
     assert system.switch_commands("desktop") == [["plasmashell", "--replace", "-p", "org.kde.plasma.desktop"]]
 
 
+INPUT_DEVICES_SAMPLE = """I: Bus=0003 Vendor=1209 Product=0003 Version=0001
+N: Name="libvirtualhid Mouse (Absolute)"
+H: Handlers=event20 mouse3 js0
+B: EV=f
+B: KEY=1f0000 0 0 0 0
+B: ABS=3
+
+I: Bus=0003 Vendor=045e Product=0b12 Version=0517
+N: Name="Microsoft Xbox Wireless Controller"
+H: Handlers=event21 js1
+B: EV=20001b
+B: KEY=7cdb000000000000 0 0 0 0
+B: ABS=3003f
+
+I: Bus=0003 Vendor=046d Product=c21d Version=4014
+N: Name="Logitech Joystick"
+H: Handlers=event22 js2
+B: KEY=fff00000000 0 0 0 0
+
+I: Bus=0011 Vendor=0001 Product=0001 Version=ab83
+N: Name="AT Translated Set 2 keyboard"
+H: Handlers=sysrq kbd event3
+B: KEY=402000000 3803078f800d001 feffffdfffefffff fffffffffffffffe
+"""
+
+
+def test_parse_gamepads_ignores_virtual_mouse():
+    assert system.parse_gamepads(INPUT_DEVICES_SAMPLE) == [
+        "Microsoft Xbox Wireless Controller", "Logitech Joystick"]
+    assert system.parse_gamepads("") == []
+    assert system._key_bits("1 0") == {64}
+    assert system._key_bits("1 0", word_bits=32) == {32}
+
+
 def test_desktop_env_strips_bigscreen():
     base = {
         "HOME": "/home/ana",

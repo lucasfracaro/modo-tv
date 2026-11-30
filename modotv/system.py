@@ -287,25 +287,51 @@ def inputhandler_running() -> bool:
     return code == 0
 
 
-def controllers() -> list[str]:
-    names = []
-    for path in sorted(glob.glob("/dev/input/by-id/*-event-joystick")):
-        base = os.path.basename(path)
-        base = re.sub(r"^(usb|bluetooth)-", "", base)
-        base = base.removesuffix("-event-joystick")
-        names.append(base.replace("_", " "))
-    if not names:
-        # Controles Bluetooth nem sempre aparecem em by-id.
+INPUT_DEVICES = "/proc/bus/input/devices"
+# Faixas de botões do kernel: BTN_JOYSTICK (0x120–0x12f) e BTN_GAMEPAD (0x130–0x13f).
+_GAMEPAD_BUTTONS = range(0x120, 0x140)
+
+
+def _key_bits(bitmap: str, word_bits: int = 64) -> set[int]:
+    """Converte a linha 'B: KEY=...' (palavras hex, a mais alta primeiro) em bits."""
+    bits = set()
+    for i, word in enumerate(reversed(bitmap.split())):
         try:
-            text = Path("/proc/bus/input/devices").read_text(errors="replace")
-        except OSError:
-            text = ""
-        for block in text.split("\n\n"):
-            if re.search(r"^H: Handlers=.*\bjs\d+", block, re.M):
-                match = re.search(r'^N: Name="([^"]*)"', block, re.M)
-                if match:
-                    names.append(match.group(1))
+            value = int(word, 16)
+        except ValueError:
+            return set()
+        for b in range(word_bits):
+            if value >> b & 1:
+                bits.add(i * word_bits + b)
+    return bits
+
+
+def parse_gamepads(text: str, word_bits: int = 64) -> list[str]:
+    """Nomes dos controles em /proc/bus/input/devices.
+
+    Conta só dispositivos com botões de joystick/gamepad. Mouses absolutos
+    virtuais (Sunshine, tablets) também ganham um js*, mas só têm botões de
+    mouse, e não são controles.
+    """
+    names = []
+    for block in text.split("\n\n"):
+        if not re.search(r"^H: Handlers=.*\bjs\d+", block, re.M):
+            continue
+        keys = re.search(r"^B: KEY=(.*)$", block, re.M)
+        if not keys or not _key_bits(keys.group(1), word_bits) & set(_GAMEPAD_BUTTONS):
+            continue
+        match = re.search(r'^N: Name="([^"]*)"', block, re.M)
+        if match and match.group(1) not in names:
+            names.append(match.group(1))
     return names
+
+
+def controllers() -> list[str]:
+    try:
+        text = Path(INPUT_DEVICES).read_text(errors="replace")
+    except OSError:
+        return []
+    return parse_gamepads(text, 64 if sys.maxsize > 2**32 else 32)
 
 
 def read_dm_autologin(dm: str | None) -> dict:
