@@ -334,9 +334,16 @@ def controllers() -> list[str]:
     return parse_gamepads(text, 64 if sys.maxsize > 2**32 else 32)
 
 
+# Prefixo que o helper põe nas linhas de [Autologin] que ele desativou.
+DISABLED_MARK = "#modo-tv# "
+
+
 def read_dm_autologin(dm: str | None) -> dict:
-    """Lê o arquivo do projeto e procura outras configurações de autologin."""
-    result = {"ours": None, "others": []}
+    """Lê o arquivo do projeto e procura outras configurações de autologin.
+
+    "disabled" lista os arquivos em que o Modo TV comentou a seção.
+    """
+    result = {"ours": None, "others": [], "disabled": []}
     if not dm or dm not in DM_CONF_DIRS:
         return result
     conf_dir = DM_CONF_DIRS[dm]
@@ -346,6 +353,8 @@ def read_dm_autologin(dm: str | None) -> dict:
     if main_conf and os.path.exists(main_conf):
         candidates.insert(0, main_conf)
     for path in candidates:
+        if path != ours and _has_disabled_autologin(path):
+            result["disabled"].append(path)
         section = parse_ini_section(path, "Autologin")
         if not section:
             continue
@@ -355,6 +364,14 @@ def read_dm_autologin(dm: str | None) -> dict:
         else:
             result["others"].append(entry)
     return result
+
+
+def _has_disabled_autologin(path: str) -> bool:
+    try:
+        text = Path(path).read_text(errors="replace")
+    except OSError:
+        return False
+    return any(line.startswith(DISABLED_MARK) for line in text.splitlines())
 
 
 def parse_ini_section(path: str, wanted: str) -> dict:
@@ -591,6 +608,28 @@ def root_autologin_command(dm: str, session_file: str | None) -> list[str]:
     return ["pkexec", helper_path(), "autologin-set", dm, user, session_file]
 
 
+def _check_other_dm_conf(dm: str, path: str) -> None:
+    """Mesma regra do helper: arquivo principal ou um .conf da pasta, nunca o nosso."""
+    if dm not in DM_CONF_DIRS:
+        raise ValueError(f"gerenciador de login não suportado: {dm}")
+    if path == DM_MAIN_CONFS.get(dm):
+        return
+    if (os.path.dirname(path) != DM_CONF_DIRS[dm]
+            or not re.fullmatch(r"[A-Za-z0-9._-]+\.conf", os.path.basename(path))
+            or os.path.basename(path) == DM_CONF_NAME):
+        raise ValueError(f"arquivo não permitido: {path}")
+
+
+def root_disable_other_autologin_command(dm: str, path: str) -> list[str]:
+    _check_other_dm_conf(dm, path)
+    return ["pkexec", helper_path(), "autologin-disable-other", dm, path]
+
+
+def root_restore_other_autologin_command(dm: str, path: str) -> list[str]:
+    _check_other_dm_conf(dm, path)
+    return ["pkexec", helper_path(), "autologin-restore-other", dm, path]
+
+
 def current_user() -> str:
     import pwd
 
@@ -807,6 +846,7 @@ def collect_status(check_repo: bool = False) -> dict:
         "boot_mode": boot_mode(dm),
         "autologin_ours": autologin["ours"] or {},
         "autologin_others": autologin["others"],
+        "autologin_disabled": autologin["disabled"],
         "bigscreen_session": find_bigscreen_session_file() or "",
         "swap_session": swap_session_command() or "",
         "inputhandler": inputhandler_running(),
@@ -857,6 +897,8 @@ def diagnostic_report() -> str:
         lines.append(f"- Do Modo TV: {a['file']} → {a['session']}")
     for a in st["autologin_others"]:
         lines.append(f"- Outro: {a['file']} → {a['session'] or '(sem sessão)'}")
+    for path in st.get("autologin_disabled", []):
+        lines.append(f"- Desativado pelo Modo TV: {path}")
     if not st["autologin_ours"] and not st["autologin_others"]:
         lines.append("- nenhum")
     lines += ["", "## Arquivos do Modo TV"]

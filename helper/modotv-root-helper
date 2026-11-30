@@ -2,12 +2,16 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Helper administrativo do Modo TV. Executado via pkexec.
 #
-# Aceita somente três ações, com argumentos validados:
+# Aceita somente estas ações, com argumentos validados:
 #   install <pacote>...                     (lista fixa de pacotes)
 #   autologin-set <dm> <usuário> <sessão>   (escreve zz-modo-tv.conf)
 #   autologin-clear <dm>                    (remove zz-modo-tv.conf)
+#   autologin-disable-other <dm> <arquivo>  (comenta a seção [Autologin] de
+#                                            outro arquivo do gerenciador)
+#   autologin-restore-other <dm> <arquivo>  (desfaz o anterior)
 #
-# Nunca faz -Sy (atualização parcial) e nunca edita arquivos de outros.
+# Nunca faz -Sy (atualização parcial). Em arquivos de outros, só comenta e
+# descomenta a seção [Autologin], marcando as linhas com "#modo-tv# ".
 
 set -euo pipefail
 export LC_ALL=C
@@ -16,11 +20,10 @@ PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin
 readonly ALLOWED_PACKAGES=(plasma-bigscreen kdeconnect steam plasma-keyboard libcec)
 readonly CONF_NAME=zz-modo-tv.conf
 readonly SESSIONS_DIR=/usr/share/wayland-sessions
+readonly MARK='#modo-tv# '
 
 die() { printf 'modotv-root-helper: %s\n' "$*" >&2; exit 2; }
 
-[[ $EUID -eq 0 ]] || die "precisa rodar como root (use pkexec)"
-[[ $# -ge 1 ]] || die "uso: install|autologin-set|autologin-clear ..."
 
 conf_dir_for() {
   case "$1" in
@@ -28,6 +31,52 @@ conf_dir_for() {
     plasmalogin) printf '/etc/plasmalogin.conf.d' ;;
     *) die "gerenciador de login não suportado: $1" ;;
   esac
+}
+
+main_conf_for() {
+  case "$1" in
+    sddm) printf '/etc/sddm.conf' ;;
+    plasmalogin) printf '/etc/plasmalogin.conf' ;;
+    *) die "gerenciador de login não suportado: $1" ;;
+  esac
+}
+
+# Aceita só o arquivo principal do gerenciador ou um .conf direto na pasta
+# .conf.d dele (nunca o nosso), arquivo comum e sem link simbólico.
+check_other_conf() {
+  local dm=$1 file=$2 dir main name
+  dir=$(conf_dir_for "$dm")
+  main=$(main_conf_for "$dm")
+  if [[ $file != "$main" ]]; then
+    [[ $file == "$dir"/* ]] || die "arquivo não permitido: $file"
+    name=${file#"$dir"/}
+    [[ $name =~ ^[A-Za-z0-9._-]+\.conf$ ]] || die "arquivo não permitido: $file"
+    [[ $name != "$CONF_NAME" ]] || die "use autologin-clear para o arquivo do Modo TV"
+  fi
+  [[ ! -L $file ]] || die "arquivo é link simbólico: $file"
+  [[ -f $file ]] || die "arquivo não encontrado: $file"
+}
+
+# Reescreve o arquivo de forma atômica, mantendo dono e permissões.
+rewrite_with() {
+  local file=$1 tmp
+  shift
+  tmp=$(mktemp "$(dirname -- "$file")/.modo-tv.XXXXXX")
+  "$@" <"$file" >"$tmp"
+  chmod --reference="$file" -- "$tmp"
+  chown --reference="$file" -- "$tmp"
+  mv -f -- "$tmp" "$file"
+}
+
+comment_autologin() {
+  awk -v mark="$MARK" '
+    /^[[:space:]]*\[/ { insec = ($0 ~ /^[[:space:]]*\[Autologin\][[:space:]]*$/) }
+    { if (insec && $0 !~ /^[[:space:]]*$/) print mark $0; else print }
+  '
+}
+
+uncomment_autologin() {
+  sed -e "s/^$MARK//"
 }
 
 is_allowed_package() {
@@ -38,56 +87,81 @@ is_allowed_package() {
   return 1
 }
 
-action=$1
-shift
+main() {
+  [[ $EUID -eq 0 ]] || die "precisa rodar como root (use pkexec)"
+  [[ $# -ge 1 ]] || die "uso: install|autologin-set|autologin-clear|autologin-disable-other|autologin-restore-other ..."
+  action=$1
+  shift
 
-case "$action" in
-  install)
-    [[ $# -ge 1 ]] || die "nenhum pacote informado"
-    for pkg in "$@"; do
-      is_allowed_package "$pkg" || die "pacote não permitido: $pkg"
-    done
-    # --needed: não reinstala o que já existe. Sem -y para evitar atualização parcial.
-    exec pacman -S --needed --noconfirm -- "$@"
-    ;;
+  case "$action" in
+    install)
+      [[ $# -ge 1 ]] || die "nenhum pacote informado"
+      for pkg in "$@"; do
+        is_allowed_package "$pkg" || die "pacote não permitido: $pkg"
+      done
+      # --needed: não reinstala o que já existe. Sem -y para evitar atualização parcial.
+      exec pacman -S --needed --noconfirm -- "$@"
+      ;;
 
-  autologin-set)
-    [[ $# -eq 3 ]] || die "uso: autologin-set <dm> <usuário> <sessão.desktop>"
-    dm=$1 user=$2 session=$3
-    dir=$(conf_dir_for "$dm")
-    [[ $user =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || die "nome de usuário inválido"
-    id -u -- "$user" >/dev/null 2>&1 || die "usuário não existe: $user"
-    [[ $(id -u -- "$user") -ge 1000 ]] || die "login automático só para usuários comuns"
-    [[ $session =~ ^[A-Za-z0-9._-]+\.desktop$ ]] || die "nome de sessão inválido"
-    [[ -f $SESSIONS_DIR/$session ]] || die "sessão não encontrada: $SESSIONS_DIR/$session"
+    autologin-set)
+      [[ $# -eq 3 ]] || die "uso: autologin-set <dm> <usuário> <sessão.desktop>"
+      dm=$1 user=$2 session=$3
+      dir=$(conf_dir_for "$dm")
+      [[ $user =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || die "nome de usuário inválido"
+      id -u -- "$user" >/dev/null 2>&1 || die "usuário não existe: $user"
+      [[ $(id -u -- "$user") -ge 1000 ]] || die "login automático só para usuários comuns"
+      [[ $session =~ ^[A-Za-z0-9._-]+\.desktop$ ]] || die "nome de sessão inválido"
+      [[ -f $SESSIONS_DIR/$session ]] || die "sessão não encontrada: $SESSIONS_DIR/$session"
 
-    install -d -m 0755 "$dir"
-    tmp=$(mktemp "$dir/.modo-tv.XXXXXX")
-    {
-      printf '# Criado pelo Modo TV. Remova este arquivo para desfazer.\n'
-      printf '[Autologin]\n'
-      printf 'User=%s\n' "$user"
-      printf 'Session=%s\n' "$session"
-      printf 'Relogin=false\n'
-    } >"$tmp"
-    chmod 0644 "$tmp"
-    mv -f -- "$tmp" "$dir/$CONF_NAME"
-    printf 'login automático: %s → %s (%s)\n' "$user" "$session" "$dir/$CONF_NAME"
-    ;;
+      install -d -m 0755 "$dir"
+      tmp=$(mktemp "$dir/.modo-tv.XXXXXX")
+      {
+        printf '# Criado pelo Modo TV. Remova este arquivo para desfazer.\n'
+        printf '[Autologin]\n'
+        printf 'User=%s\n' "$user"
+        printf 'Session=%s\n' "$session"
+        printf 'Relogin=false\n'
+      } >"$tmp"
+      chmod 0644 "$tmp"
+      mv -f -- "$tmp" "$dir/$CONF_NAME"
+      printf 'login automático: %s → %s (%s)\n' "$user" "$session" "$dir/$CONF_NAME"
+      ;;
 
-  autologin-clear)
-    [[ $# -eq 1 ]] || die "uso: autologin-clear <dm>"
-    dir=$(conf_dir_for "$1")
-    if [[ -f $dir/$CONF_NAME ]]; then
-      grep -q '^# Criado pelo Modo TV' "$dir/$CONF_NAME" || die "$dir/$CONF_NAME não parece ser do Modo TV"
-      rm -f -- "$dir/$CONF_NAME"
-      printf 'removido: %s\n' "$dir/$CONF_NAME"
-    else
-      printf 'nada a remover\n'
-    fi
-    ;;
+    autologin-clear)
+      [[ $# -eq 1 ]] || die "uso: autologin-clear <dm>"
+      dir=$(conf_dir_for "$1")
+      if [[ -f $dir/$CONF_NAME ]]; then
+        grep -q '^# Criado pelo Modo TV' "$dir/$CONF_NAME" || die "$dir/$CONF_NAME não parece ser do Modo TV"
+        rm -f -- "$dir/$CONF_NAME"
+        printf 'removido: %s\n' "$dir/$CONF_NAME"
+      else
+        printf 'nada a remover\n'
+      fi
+      ;;
 
-  *)
-    die "ação desconhecida: $action"
-    ;;
-esac
+    autologin-disable-other)
+      [[ $# -eq 2 ]] || die "uso: autologin-disable-other <dm> <arquivo>"
+      check_other_conf "$1" "$2"
+      grep -Eq '^[[:space:]]*\[Autologin\][[:space:]]*$' "$2" || { printf 'nada a desativar em %s\n' "$2"; exit 0; }
+      rewrite_with "$2" comment_autologin
+      printf 'login automático desativado em %s (linhas marcadas com "%s")\n' "$2" "$MARK"
+      ;;
+
+    autologin-restore-other)
+      [[ $# -eq 2 ]] || die "uso: autologin-restore-other <dm> <arquivo>"
+      check_other_conf "$1" "$2"
+      grep -q "^$MARK" "$2" || { printf 'nada a restaurar em %s\n' "$2"; exit 0; }
+      rewrite_with "$2" uncomment_autologin
+      printf 'login automático restaurado em %s\n' "$2"
+      ;;
+
+    *)
+      die "ação desconhecida: $action"
+      ;;
+  esac
+}
+
+# Os testes carregam este arquivo com "source" para testar as funções sem root.
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+  main "$@"
+fi

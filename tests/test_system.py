@@ -349,6 +349,63 @@ def test_helper_rejects_bad_input(args):
     assert "modotv-root-helper:" in proc.stderr
 
 
+@pytest.mark.parametrize("args", [
+    ["sddm", "/etc/passwd"],
+    ["sddm", "/etc/sddm.conf.d/../../etc/shadow"],
+    ["sddm", "/etc/sddm.conf.d/zz-modo-tv.conf"],
+    ["sddm", "/etc/sddm.conf.d/sub/x.conf"],
+    ["sddm", "/etc/plasmalogin.conf"],
+    ["gdm", "/etc/gdm/custom.conf"],
+])
+def test_helper_rejects_bad_other_conf(args):
+    script = f'source "{HELPER}"; check_other_conf "$1" "$2"'
+    proc = subprocess.run(["bash", "-c", script, "x", *args], capture_output=True, text=True)
+    assert proc.returncode == 2, proc.stdout + proc.stderr
+    assert "modotv-root-helper:" in proc.stderr
+
+
+def test_helper_comment_and_restore_autologin(tmp_path):
+    original = "[General]\nNumlock=on\n\n[Autologin]\nSession=plasma\nUser=ana\n\n[Theme]\nCurrent=breeze\n"
+    conf = tmp_path / "sddm.conf"
+    conf.write_text(original)
+
+    def run_fn(fn):
+        script = f'source "{HELPER}"; {fn} < "$1"'
+        proc = subprocess.run(["bash", "-c", script, "x", str(conf)], capture_output=True, text=True)
+        assert proc.returncode == 0, proc.stderr
+        return proc.stdout
+
+    commented = run_fn("comment_autologin")
+    assert commented == ("[General]\nNumlock=on\n\n#modo-tv# [Autologin]\n#modo-tv# Session=plasma\n"
+                         "#modo-tv# User=ana\n\n[Theme]\nCurrent=breeze\n")
+    conf.write_text(commented)
+    assert system.parse_ini_section(str(conf), "Autologin") == {}
+    assert system._has_disabled_autologin(str(conf))
+    assert run_fn("uncomment_autologin") == original
+
+
+def test_other_autologin_commands(monkeypatch, isolated_system_paths):
+    main = system.DM_MAIN_CONFS["sddm"]
+    conf_d = system.DM_CONF_DIRS["sddm"]
+    cmd = system.root_disable_other_autologin_command("sddm", main)
+    assert cmd[0] == "pkexec" and cmd[2:] == ["autologin-disable-other", "sddm", main]
+    assert system.root_restore_other_autologin_command("sddm", f"{conf_d}/kde_settings.conf")[2] == \
+        "autologin-restore-other"
+    for bad in ["/etc/passwd", f"{conf_d}/{system.DM_CONF_NAME}", f"{conf_d}/../x.conf"]:
+        with pytest.raises(ValueError):
+            system.root_disable_other_autologin_command("sddm", bad)
+    with pytest.raises(ValueError):
+        system.root_disable_other_autologin_command("gdm", main)
+
+
+def test_read_dm_autologin_lists_disabled(isolated_system_paths):
+    main = Path(system.DM_MAIN_CONFS["sddm"])
+    main.parent.mkdir(parents=True, exist_ok=True)
+    main.write_text("#modo-tv# [Autologin]\n#modo-tv# Session=plasma\n")
+    info = system.read_dm_autologin("sddm")
+    assert info["others"] == [] and info["disabled"] == [str(main)]
+
+
 def test_helper_rejects_root_autologin():
     if os.geteuid() != 0:
         pytest.skip("só verificável rodando como root")

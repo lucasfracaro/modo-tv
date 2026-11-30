@@ -325,8 +325,14 @@ ApplicationWindow {
                         var t = "Atenção: outro arquivo já define login automático e pode ter prioridade:"
                         for (var i = 0; i < others.length; ++i)
                             t += "\n• " + others[i].file + " → " + (others[i].session || "(sem sessão)")
-                        return t
+                        return t + "\nO Modo TV pode comentar essa seção (as linhas ficam marcadas e dá para desfazer)."
                     }
+                }
+                TvButton {
+                    visible: (st.autologin_others || []).length > 0
+                    text: "🔧  Desativar o login automático desses arquivos"
+                    enabled: !backend.busy && st.dm_supported === true
+                    onClicked: backend.disableOtherAutologin()
                 }
                 Label {
                     visible: st.dm_supported === false
@@ -453,7 +459,7 @@ ApplicationWindow {
             // -------------------------------------------------- Desfazer
             TvPage {
                 title: "Desfazer"
-                subtitle: "Remove os atalhos, o autostart e o login automático criados pelo Modo TV. Pacotes instalados ficam no sistema (remova pelo gerenciador de pacotes se quiser)."
+                subtitle: "Remove os atalhos, o autostart e o login automático criados pelo Modo TV, e reativa o login automático de outros arquivos que ele tiver desativado. Pacotes instalados ficam no sistema (remova pelo gerenciador de pacotes se quiser)."
                 onBackToMenu: win.backToMenu()
 
                 TvButton {

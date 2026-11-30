@@ -26,6 +26,7 @@ FAKE = {
     "boot_mode": "desktop",
     "autologin_ours": {},
     "autologin_others": [],
+    "autologin_disabled": [],
     "bigscreen_session": "plasma-bigscreen-wayland.desktop",
     "swap_session": "/usr/bin/plasma-bigscreen-swap-session",
     "inputhandler": False,

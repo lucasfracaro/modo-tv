@@ -219,6 +219,22 @@ class Backend(QObject):
         else:
             after(True)
 
+    @Slot()
+    def disableOtherAutologin(self) -> None:
+        dm = self._status.get("dm")
+        files = [o["file"] for o in self._status.get("autologin_others", [])]
+        try:
+            cmds = [system.root_disable_other_autologin_command(dm, f) for f in files]
+        except ValueError as exc:
+            self.message.emit(str(exc), True)
+            return
+        if not cmds:
+            self.message.emit("Nenhum outro login automático encontrado.", False)
+            return
+        self._append("Desativando o login automático de outros arquivos (vai pedir sua senha)")
+        self._run_queue(cmds, after=lambda ok: ok and self.message.emit(
+            "Login automático de outros arquivos desativado. Dá para desfazer na página Desfazer.", False))
+
     @Slot("QVariantList")
     def createLaunchers(self, keys) -> None:
         res = system.create_launchers([str(k) for k in keys], dry_run=self._dry_run)
@@ -275,9 +291,14 @@ class Backend(QObject):
         res.ok = res.ok and res2.ok
         self._append(res.text())
         dm = self._status.get("dm")
-        if dm in system.DM_CONF_DIRS and self._status.get("autologin_ours"):
-            self._run_queue([system.root_autologin_command(dm, None)],
-                            after=lambda ok: ok and self.message.emit("Tudo desfeito.", False))
+        root_cmds = []
+        if dm in system.DM_CONF_DIRS:
+            if self._status.get("autologin_ours"):
+                root_cmds.append(system.root_autologin_command(dm, None))
+            for path in self._status.get("autologin_disabled", []):
+                root_cmds.append(system.root_restore_other_autologin_command(dm, path))
+        if root_cmds:
+            self._run_queue(root_cmds, after=lambda ok: ok and self.message.emit("Tudo desfeito.", False))
         else:
             self.message.emit("Tudo desfeito." if res.ok else "Desfeito com avisos; veja o registro.", not res.ok)
             self.refresh()
