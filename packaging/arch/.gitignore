@@ -1,0 +1,6 @@
+# Saídas do makepkg
+/src/
+/pkg/
+/modo-tv/
+*.pkg.tar.*
+*.log

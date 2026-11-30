@@ -1,0 +1,68 @@
+# Maintainer: Lucas Fracaro
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Pacote do Modo TV direto do git (instala para todos os usuários).
+# Não use junto com o install.sh (que instala só para o seu usuário em
+# ~/.local): rode "bash uninstall.sh" antes de instalar este pacote.
+#
+#   cd packaging/arch && makepkg -si
+
+pkgname=modo-tv-git
+_pkgname=modo-tv
+pkgver=r0
+pkgrel=1
+pkgdesc="Configurador gráfico do Plasma Bigscreen para usar o PC na TV com controle"
+arch=(any)
+url="https://github.com/lucasfracaro/modo-tv"
+license=(GPL-3.0-or-later)
+depends=(python pyside6 polkit systemd plasma-workspace)
+makedepends=(git)
+optdepends=(
+  'plasma-bigscreen: interface de TV (o app também instala pela página Instalar)'
+  'steam: atalho para o Big Picture'
+  'kdeconnect: celular como controle remoto'
+)
+provides=("$_pkgname")
+conflicts=("$_pkgname")
+source=("$_pkgname::git+$url.git")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd "$_pkgname"
+  printf 'r%s.%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+}
+
+package() {
+  cd "$_pkgname"
+  local app=/usr/share/$_pkgname
+
+  install -d "$pkgdir$app"
+  cp -r modotv qml helper "$pkgdir$app/"
+  install -m 0644 run.py "$pkgdir$app/run.py"
+  chmod 0755 "$pkgdir$app/helper/modotv-root-helper"
+  find "$pkgdir$app" -name '__pycache__' -prune -exec rm -rf {} +
+
+  # MODOTV_SELF: os atalhos criados pelo app chamam este comando.
+  install -d "$pkgdir/usr/bin"
+  cat >"$pkgdir/usr/bin/$_pkgname" <<SCRIPT
+#!/usr/bin/env bash
+export MODOTV_SELF=/usr/bin/$_pkgname
+exec python3 -P $app/run.py "\$@"
+SCRIPT
+  chmod 0755 "$pkgdir/usr/bin/$_pkgname"
+
+  install -d "$pkgdir/usr/share/applications"
+  cat >"$pkgdir/usr/share/applications/$_pkgname.desktop" <<DESKTOP
+[Desktop Entry]
+Type=Application
+Name=Modo TV
+GenericName=Configurar o PC para TV
+Comment=Instala e configura o Plasma Bigscreen para usar o PC na TV com controle
+Exec=/usr/bin/$_pkgname
+Icon=video-television
+Categories=Settings;HardwareSettings;
+Keywords=tv;bigscreen;controle;gamepad;steam;
+DESKTOP
+
+  install -Dm 0644 README.md "$pkgdir/usr/share/doc/$_pkgname/README.md"
+}
