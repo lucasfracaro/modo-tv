@@ -41,6 +41,7 @@ DM_MAIN_CONFS = {
 }
 WAYLAND_SESSIONS = "/usr/share/wayland-sessions"
 PLASMA_SHELLS = "/usr/share/plasma/shells"
+DISPLAY_MANAGER_LINK = "/etc/systemd/system/display-manager.service"
 DESKTOP_SHELL_ID = "org.kde.plasma.desktop"
 
 # Pacotes que a interface oferece. O helper root aceita SOMENTE estes nomes.
@@ -208,9 +209,8 @@ def swap_session_command() -> str | None:
 
 def display_manager() -> str | None:
     """Nome do gerenciador de login ativo (sddm, plasmalogin, ...)."""
-    link = "/etc/systemd/system/display-manager.service"
     try:
-        target = os.path.basename(os.readlink(link))
+        target = os.path.basename(os.readlink(DISPLAY_MANAGER_LINK))
     except OSError:
         return None
     return target.removesuffix(".service") or None

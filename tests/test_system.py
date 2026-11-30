@@ -15,6 +15,20 @@ from modotv import system  # noqa: E402
 HELPER = ROOT / "helper" / "modotv-root-helper"
 
 
+@pytest.fixture(autouse=True)
+def isolated_system_paths(tmp_path, monkeypatch):
+    """Nenhum teste lê /etc, /usr/share ou /proc da máquina que roda os testes."""
+    fake = tmp_path / "sistema"
+    for name, sub in [("WAYLAND_SESSIONS", "wayland-sessions"), ("PLASMA_SHELLS", "shells"),
+                      ("DISPLAY_MANAGER_LINK", "display-manager.service"),
+                      ("INPUT_DEVICES", "input-devices")]:
+        monkeypatch.setattr(system, name, str(fake / sub))
+    for dm in list(system.DM_CONF_DIRS):
+        monkeypatch.setitem(system.DM_CONF_DIRS, dm, str(fake / f"{dm}.conf.d"))
+        monkeypatch.setitem(system.DM_MAIN_CONFS, dm, str(fake / f"{dm}.conf"))
+    return fake
+
+
 @pytest.fixture
 def home(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
