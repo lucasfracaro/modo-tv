@@ -29,8 +29,10 @@ remove_if_ours() {  # remove só arquivos marcados como do Modo TV
 }
 
 # Se estiver no modo TV por troca na mesma sessão, volta ao Desktop antes.
-if pgrep -a plasmashell 2>/dev/null | grep -q bigscreen && [[ ${XDG_SESSION_DESKTOP:-} != *bigscreen* ]]; then
-  echo "• Voltando ao Desktop antes de desinstalar"
+# O próprio app sabe detectar a troca (inclusive a feita pelo swap-session,
+# que não aparece na linha de comando) e encerra o tradutor de controle.
+if [[ ${XDG_SESSION_DESKTOP:-} != *bigscreen* ]] && pgrep -x plasmashell >/dev/null 2>&1; then
+  echo "• Voltando ao Desktop antes de desinstalar (se estiver no modo TV)"
   if ((SIMULAR)); then echo "  [simulação] modo-tv --trocar desktop"
   elif [[ -x $WRAPPER ]]; then "$WRAPPER" --trocar desktop || true
   fi
@@ -48,6 +50,22 @@ for dm_dir in /etc/sddm.conf.d /etc/plasmalogin.conf.d; do
   else
     echo "  remova manualmente: sudo rm $conf"
   fi
+done
+
+# Reativa o login automático que o Modo TV comentou em outros arquivos.
+for dm in sddm plasmalogin; do
+  for conf in "/etc/$dm.conf" "/etc/$dm.conf.d"/*.conf; do
+    [[ -f $conf && $conf != */zz-modo-tv.conf ]] || continue
+    grep -q '^#modo-tv# ' "$conf" 2>/dev/null || continue
+    if ((SIMULAR)); then
+      echo "  [simulação] pkexec $HELPER autologin-restore-other $dm $conf"
+    elif [[ -x $HELPER ]]; then
+      pkexec "$HELPER" autologin-restore-other "$dm" "$conf" \
+        || echo "  não foi possível restaurar $conf (tire o prefixo '#modo-tv# ' das linhas com sudo)"
+    else
+      echo "  restaure manualmente: tire o prefixo '#modo-tv# ' das linhas de $conf (com sudo)"
+    fi
+  done
 done
 
 echo "• Atalhos e autostart"

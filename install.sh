@@ -114,7 +114,7 @@ GenericName=Configurar o PC para TV
 Comment=Instala e configura o Plasma Bigscreen para usar o PC na TV com controle
 Exec=$(desktop_quote "$WRAPPER")
 Icon=video-television
-Categories=Settings;System;
+Categories=Settings;HardwareSettings;
 Keywords=tv;bigscreen;controle;gamepad;steam;
 X-ModoTV=true
 EOF
