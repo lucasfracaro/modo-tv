@@ -8,11 +8,16 @@ ApplicationWindow {
     property bool startFullScreen: false
 
     // Escala: em tela cheia (TV) cresce com a tela, nunca abaixo de 1.
-    // Em janela (monitor/notebook, visto de perto) fica menor e não cresce
-    // ao maximizar; só diminui um pouco se a janela for pequena.
+    // Em janela (monitor/notebook, visto de perto) segue a fonte do sistema
+    // (Configurações do Plasma → Fontes): o texto base fica um pouco maior
+    // que ela, não cresce ao maximizar e só diminui se a janela for pequena.
     readonly property bool tvLayout: visibility === Window.FullScreen
+    readonly property real systemFontPx: Qt.application.font.pixelSize > 0
+        ? Qt.application.font.pixelSize
+        : Qt.application.font.pointSize * Screen.logicalPixelDensity * 25.4 / 72
+    readonly property real desktopScale: Math.max(0.6, Math.min(1.2, systemFontPx * 1.1 / 18))
     readonly property real s: tvLayout ? Math.max(1, Math.min(width / 1280, height / 720))
-                                       : Math.max(0.65, Math.min(0.8, width / 1600))
+                                       : desktopScale * Math.max(0.8, Math.min(1, width / 1280))
     readonly property color accent: palette.highlight
     readonly property color fg: palette.windowText
     readonly property var st: backend.status
