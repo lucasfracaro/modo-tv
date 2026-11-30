@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Inicia o Modo TV direto da pasta do projeto: python3 run.py [opções]."""
 import os
 import sys

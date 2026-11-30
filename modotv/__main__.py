@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Modo TV: configurador do Plasma Bigscreen para usar o PC na TV só com controle.
 
 Uso:

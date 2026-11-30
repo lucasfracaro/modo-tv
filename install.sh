@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Instala o Modo TV para o usuário atual (sem root, exceto para o PySide6 se faltar).
 #
 #   bash install.sh            instala ou atualiza

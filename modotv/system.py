@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Detecção do ambiente e ações do Modo TV.
 
 Este módulo não depende de Qt, para poder ser usado pela linha de comando

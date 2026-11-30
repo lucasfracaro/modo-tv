@@ -96,4 +96,6 @@ shellcheck install.sh uninstall.sh helper/modotv-root-helper
 Estrutura: `modotv/system.py` (detecção e ações, sem Qt), `modotv/backend.py` (ponte com o QML),
 `qml/` (interface), `helper/` (ações de root), `tests/`.
 
-Licença: escolha antes de publicar (sugestão: GPL-3.0, compatível com o ecossistema KDE).
+## Licença
+
+GPL-3.0-or-later. Veja o arquivo [LICENSE](LICENSE).

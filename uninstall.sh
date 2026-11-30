@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Remove o Modo TV e tudo que ele criou. Não remove pacotes do sistema.
 #
 #   bash uninstall.sh            desinstala

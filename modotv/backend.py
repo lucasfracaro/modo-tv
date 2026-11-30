@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Ponte entre o QML e o módulo system."""
 
 from __future__ import annotations

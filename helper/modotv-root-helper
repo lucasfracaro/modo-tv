@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Helper administrativo do Modo TV. Executado via pkexec.
 #
 # Aceita somente três ações, com argumentos validados:
